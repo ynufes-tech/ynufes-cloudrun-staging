@@ -3,13 +3,20 @@ on:
   push:
     branches:
       - main
+concurrency:
+  group: staging-proxy
+  cancel-in-progress: false
 jobs:
+  security:
+    uses: ./.github/workflows/security.yaml
+    permissions:
+      contents: read
   build-and-deploy:
+    needs: security
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
-      pull-requests: write
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -39,20 +46,27 @@ jobs:
           registry: asia-northeast1-docker.pkg.dev
 
       - name: Build and push Docker image for nginx
+        id: build
         uses: docker/build-push-action@v5
         with:
           push: true
-          tags: asia-northeast1-docker.pkg.dev/ynufes-hp-cloudrun/staging/nginx:latest
+          tags: asia-northeast1-docker.pkg.dev/ynufes-hp-cloudrun/staging/nginx:${{ github.sha }}
           context: .
           file: ./Dockerfile
 
-      - name: Deploy to Cloud Run
-        id: deploy
-        uses: google-github-actions/deploy-cloudrun@v2
-        with:
-          metadata: ./service.yaml
-          region: asia-northeast1
-
-      - name: Make CloudRun accessible
+      - name: Reject vulnerable runtime images
+        env:
+          TRIVY_USERNAME: oauth2accesstoken
+          TRIVY_PASSWORD: ${{ steps.auth.outputs.access_token }}
+          IMAGE_REF: asia-northeast1-docker.pkg.dev/ynufes-hp-cloudrun/staging/nginx@${{ steps.build.outputs.digest }}
         run: |
-          gcloud run services add-iam-policy-binding hp-stg --region=asia-northeast1 --member=allUsers --role=roles/run.invoker
+          docker run --rm -e TRIVY_USERNAME -e TRIVY_PASSWORD \
+            aquasec/trivy:0.71.1@sha256:53570e6911c2361ebe7995228088cf83a6b9b73e7f3cdca44bd8f8f425e80fa7 \
+            image --image-src remote --scanners vuln --exit-code 1 --severity MEDIUM,HIGH,CRITICAL "$IMAGE_REF"
+
+      - name: Update only the scanned proxy and preserve site digests and IAM
+        env:
+          IMAGE: asia-northeast1-docker.pkg.dev/ynufes-hp-cloudrun/staging/nginx@${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          gcloud run services update hp-stg --project=ynufes-hp-cloudrun --region=asia-northeast1 --quiet --container=frontend --image="$IMAGE"
